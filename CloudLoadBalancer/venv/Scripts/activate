@@ -39,10 +39,10 @@ deactivate nondestructive
 if [ "${OSTYPE:-}" = "cygwin" ] || [ "${OSTYPE:-}" = "msys" ] ; then
     # transform D:\path\to\venv to /d/path/to/venv on MSYS
     # and to /cygdrive/d/path/to/venv on Cygwin
-    export VIRTUAL_ENV=$(cygpath "D:\sem5\Introduction to Cloud Computing\CloudLoadBalancer\venv")
+    export VIRTUAL_ENV=$(cygpath "D:\Semester\sem5\Introduction to Cloud Computing\Cloud-Load-Balancing-with-Agentic-AI\CloudLoadBalancer\venv")
 else
     # use the path as-is
-    export VIRTUAL_ENV="D:\sem5\Introduction to Cloud Computing\CloudLoadBalancer\venv"
+    export VIRTUAL_ENV="D:\Semester\sem5\Introduction to Cloud Computing\Cloud-Load-Balancing-with-Agentic-AI\CloudLoadBalancer\venv"
 fi
 
 _OLD_VIRTUAL_PATH="$PATH"
