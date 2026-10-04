@@ -20,6 +20,9 @@ class DecisionRoutingAgent:
 
     def __init__(self):
 
+        # Agent Memory reference
+        self.memory = None
+
         # =====================================================
         # BASE RESOURCE WEIGHTS
         # =====================================================
@@ -39,6 +42,14 @@ class DecisionRoutingAgent:
     # =========================================================
     # NORMALIZE CPU / MEMORY
     # =========================================================
+
+    # =========================================================
+    # CONNECT AGENT MEMORY
+    # =========================================================
+
+    def set_memory(self, memory):
+
+        self.memory = memory
 
     def resource_score(self, utilization):
 
@@ -293,6 +304,47 @@ class DecisionRoutingAgent:
             )
 
     # =========================================================
+    # MEMORY SCORE
+    # =========================================================
+
+    def memory_score(
+        self,
+        server_name,
+        workload_type,
+        traffic_state
+    ):
+
+        # No memory available yet
+        if self.memory is None:
+            return 0.5
+
+        experiences = self.memory.get_condition_experiences(
+            workload_type,
+            traffic_state
+        )
+
+        server_experiences = [
+            experience
+            for experience in experiences
+            if experience["selected_server"] == server_name
+        ]
+
+        # No previous experience for this server
+        if not server_experiences:
+            return 0.5
+
+        sla_met = sum(
+            1
+            for experience in server_experiences
+            if experience["sla_status"] == "SLA_MET"
+        )
+
+        total = len(server_experiences)
+
+        # Higher SLA compliance = higher historical score
+        return sla_met / total
+
+    # =========================================================
     # CALCULATE SERVER SCORE
     # =========================================================
 
@@ -446,20 +498,36 @@ class DecisionRoutingAgent:
         )
 
         # -----------------------------------------------------
+        # MEMORY SCORE
+        # -----------------------------------------------------
+
+        historical_memory_score = self.memory_score(
+
+            server["server"],
+
+            workload_type,
+
+            traffic_state
+        )
+        # -----------------------------------------------------
         # FINAL SCORE
         # -----------------------------------------------------
 
         final_score = (
 
-            base_score * 0.50
+            base_score * 0.45
 
             +
 
-            workload_score * 0.30
+            workload_score * 0.25
 
             +
 
-            traffic_score * 0.20
+            traffic_score * 0.15
+
+            +
+
+            historical_memory_score * 0.15
         )
 
         return {
@@ -500,6 +568,11 @@ class DecisionRoutingAgent:
 
             "traffic_score": round(
                 traffic_score,
+                4
+            ),
+
+            "historical_memory_score": round(
+                historical_memory_score,
                 4
             ),
 

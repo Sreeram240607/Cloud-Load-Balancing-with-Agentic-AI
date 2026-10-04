@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: load-balancer-sa
+  namespace: default
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: load-balancer-role
+  namespace: default
+rules:
+  # Allow the Resource Monitoring Agent
+  # to read Kubernetes Pod information
+  - apiGroups: [""]
+    resources:
+      - pods
+    verbs:
+      - get
+      - list
+      - watch
+    
+  - apiGroups:
+      - metrics.k8s.io
+    resources:
+      - pods
+    verbs:
+      - get
+      - list
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: load-balancer-rolebinding
+  namespace: default
+subjects:
+  - kind: ServiceAccount
+    name: load-balancer-sa
+    namespace: default
+roleRef:
+  kind: Role
+  name: load-balancer-role
+  apiGroup: rbac.authorization.k8s.io

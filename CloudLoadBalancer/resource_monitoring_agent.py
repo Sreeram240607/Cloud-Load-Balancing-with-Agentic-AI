@@ -1,4 +1,5 @@
-import docker
+from kubernetes import client, config
+from kubernetes.client.rest import ApiException
 import time
 
 
@@ -6,18 +7,51 @@ class ResourceMonitoringAgent:
 
     def __init__(self):
 
-        # Connect to Docker
-        self.client = docker.from_env()
+        # =========================================================
+        # CONNECT TO KUBERNETES
+        # =========================================================
 
-        # Map logical servers to Docker images
+        try:
+            # Use in-cluster configuration when the agent runs
+            # inside a Kubernetes Pod.
+            #
+            # Fall back to the local kubeconfig when running
+            # directly from the Windows host for testing.
+            try:
+                config.load_incluster_config()
+                print("Connected to Kubernetes cluster from inside Pod")
+            except config.ConfigException:
+                try:
+                    config.load_kube_config()
+                    print("Connected to Kubernetes cluster from local machine")
+                except Exception:
+                    print("Warning: Running without Kubernetes cluster connection.")
+
+        except Exception as e:
+            print(f"Failed to connect to Kubernetes: {e}")
+            raise
+
+        # Kubernetes APIs
+        self.core_api = client.CoreV1Api()
+
+        # Metrics API is accessed through the custom objects API
+        self.custom_api = client.CustomObjectsApi()
+
+        # =========================================================
+        # MAP LOGICAL SERVERS TO KUBERNETES LABELS
+        # =========================================================
+
         self.servers = {
-            "Server 1": "server1-image",
-            "Server 2": "server2-image",
-            "Server 3": "server3-image"
+            "Server 1": "server1",
+            "Server 2": "server2",
+            "Server 3": "server3"
         }
 
-        # These two values will later be updated
-        # by the load balancer.
+        # =========================================================
+        # APPLICATION METRICS
+        # =========================================================
+
+        # These values are updated by the Load Balancer.
         self.application_metrics = {
 
             "Server 1": {
@@ -37,204 +71,255 @@ class ResourceMonitoringAgent:
         }
 
     # =========================================================
-    # FIND CONTAINER
+    # FIND KUBERNETES POD
     # =========================================================
 
-    def get_container(self, image_name):
+    def get_pod(self, app_label):
 
-        containers = self.client.containers.list()
+        try:
 
-        for container in containers:
+            pods = self.core_api.list_namespaced_pod(
+                namespace="default",
+                label_selector=f"app={app_label}"
+            )
 
-            image_tags = container.image.tags
+            # Find a running pod
+            for pod in pods.items:
 
-            for tag in image_tags:
+                if pod.status.phase == "Running":
+                    return pod
 
-                if image_name in tag:
+            # If no Running pod exists, return first pod
+            if pods.items:
+                return pods.items[0]
 
-                    return container
+            return None
 
-        return None
+        except ApiException as e:
+
+            print(
+                f"Kubernetes API error while finding "
+                f"pod for {app_label}: {e}"
+            )
+
+            return None
 
     # =========================================================
-    # CPU UTILIZATION
+    # GET POD METRICS
     # =========================================================
 
-    def calculate_cpu_percent(self, stats):
+    def get_pod_metrics(self, pod_name):
 
-        cpu_stats = stats.get(
-            "cpu_stats",
-            {}
-        )
+        try:
 
-        previous_cpu_stats = stats.get(
-            "precpu_stats",
-            {}
-        )
+            metrics = self.custom_api.get_namespaced_custom_object(
+                group="metrics.k8s.io",
+                version="v1beta1",
+                namespace="default",
+                plural="pods",
+                name=pod_name
+            )
 
-        cpu_usage = cpu_stats.get(
-            "cpu_usage",
-            {}
-        )
+            return metrics
 
-        previous_cpu_usage = previous_cpu_stats.get(
-            "cpu_usage",
-            {}
-        )
+        except ApiException as e:
 
-        total_cpu = cpu_usage.get(
-            "total_usage",
-            0
-        )
+            print(
+                f"Metrics API error for pod "
+                f"{pod_name}: {e}"
+            )
 
-        previous_total_cpu = previous_cpu_usage.get(
-            "total_usage",
-            0
-        )
+            return None
 
-        cpu_delta = (
-            total_cpu -
-            previous_total_cpu
-        )
+    # =========================================================
+    # CONVERT CPU VALUE TO MILLICORES
+    # =========================================================
 
-        system_cpu = cpu_stats.get(
-            "system_cpu_usage",
-            0
-        )
+    def cpu_to_millicores(self, cpu):
 
-        previous_system_cpu = previous_cpu_stats.get(
-            "system_cpu_usage",
-            0
-        )
+        if cpu is None:
+            return 0.0
 
-        system_delta = (
-            system_cpu -
-            previous_system_cpu
-        )
+        cpu = str(cpu)
 
-        cpu_count = cpu_stats.get(
-            "online_cpus",
-            1
-        )
+        try:
 
-        if system_delta > 0 and cpu_delta > 0:
+            if cpu.endswith("n"):
+                # nanocores
+                return float(cpu[:-1]) / 1_000_000
+
+            elif cpu.endswith("u"):
+                # microcores
+                return float(cpu[:-1]) / 1_000
+
+            elif cpu.endswith("m"):
+                # millicores
+                return float(cpu[:-1])
+
+            else:
+                # cores
+                return float(cpu) * 1000
+
+        except ValueError:
+            return 0.0
+
+    # =========================================================
+    # CONVERT MEMORY VALUE TO MB
+    # =========================================================
+
+    def memory_to_mb(self, memory):
+
+        if memory is None:
+            return 0.0
+
+        memory = str(memory)
+
+        try:
+
+            if memory.endswith("Ki"):
+                return float(memory[:-2]) / 1024
+
+            elif memory.endswith("Mi"):
+                return float(memory[:-2])
+
+            elif memory.endswith("Gi"):
+                return float(memory[:-2]) * 1024
+
+            elif memory.endswith("Ti"):
+                return float(memory[:-2]) * 1024 * 1024
+
+            elif memory.endswith("K"):
+                return float(memory[:-1]) / 1024
+
+            elif memory.endswith("M"):
+                return float(memory[:-1])
+
+            elif memory.endswith("G"):
+                return float(memory[:-1]) * 1024
+
+            else:
+                # Assume bytes
+                return float(memory) / (1024 * 1024)
+
+        except ValueError:
+            return 0.0
+
+    # =========================================================
+    # GET CPU AND MEMORY
+    # =========================================================
+
+    def get_resource_usage(self, pod_name):
+
+        metrics = self.get_pod_metrics(pod_name)
+
+        if metrics is None:
+            return 0.0, 0.0, 0.0
+
+        try:
+
+            containers = metrics.get(
+                "containers",
+                []
+            )
+
+            total_cpu_millicores = 0.0
+            total_memory_mb = 0.0
+
+            for container in containers:
+
+                usage = container.get(
+                    "usage",
+                    {}
+                )
+
+                cpu = usage.get(
+                    "cpu",
+                    "0"
+                )
+
+                memory = usage.get(
+                    "memory",
+                    "0"
+                )
+
+                total_cpu_millicores += (
+                    self.cpu_to_millicores(cpu)
+                )
+
+                total_memory_mb += (
+                    self.memory_to_mb(memory)
+                )
+
+            # -------------------------------------------------
+            # CPU PERCENT
+            # -------------------------------------------------
+            #
+            # We use the same simple prototype assumption
+            # that 1000 millicores = 100% of one CPU.
+            #
+            # This gives:
+            #
+            # 10m  -> 1%
+            # 20m  -> 2%
+            # 100m -> 10%
+            #
+            # This is a prototype representation, not a
+            # universal Kubernetes CPU utilization percentage.
+            # -------------------------------------------------
 
             cpu_percent = (
-                (cpu_delta / system_delta)
-                * cpu_count
-                * 100
+                total_cpu_millicores / 10
             )
 
-            return round(
-                cpu_percent,
-                2
+            cpu_percent = max(
+                0.0,
+                min(100.0, cpu_percent)
             )
 
-        return 0.0
-
-    # =========================================================
-    # MEMORY UTILIZATION
-    # =========================================================
-
-    def get_memory_metrics(self, stats):
-
-        memory_stats = stats.get(
-            "memory_stats",
-            {}
-        )
-
-        memory_usage = memory_stats.get(
-            "usage",
-            0
-        )
-
-        memory_limit = memory_stats.get(
-            "limit",
-            1
-        )
-
-        memory_percent = (
-            memory_usage /
-            memory_limit
-        ) * 100
-
-        memory_usage_mb = (
-            memory_usage /
-            (1024 * 1024)
-        )
-
-        return (
-            round(memory_percent, 2),
-            round(memory_usage_mb, 2)
-        )
-
-    # =========================================================
-    # NETWORK I/O
-    # =========================================================
-
-    def get_network_metrics(self, stats):
-
-        networks = stats.get(
-            "networks",
-            {}
-        )
-
-        total_rx = 0
-        total_tx = 0
-
-        for network in networks.values():
-
-            total_rx += network.get(
-                "rx_bytes",
-                0
+            return (
+                round(cpu_percent, 2),
+                round(total_memory_mb, 2),
+                round(total_cpu_millicores, 2)
             )
 
-            total_tx += network.get(
-                "tx_bytes",
-                0
+        except Exception as e:
+
+            print(
+                f"Error processing metrics "
+                f"for {pod_name}: {e}"
             )
 
-        rx_mb = (
-            total_rx /
-            (1024 * 1024)
-        )
-
-        tx_mb = (
-            total_tx /
-            (1024 * 1024)
-        )
-
-        return (
-            round(rx_mb, 2),
-            round(tx_mb, 2)
-        )
+            return 0.0, 0.0, 0.0
 
     # =========================================================
-    # SERVER METRICS
+    # GET SERVER METRICS
     # =========================================================
 
     def get_server_metrics(
         self,
         server_name,
-        image_name
+        app_label
     ):
 
-        container = self.get_container(
-            image_name
+        pod = self.get_pod(
+            app_label
         )
 
         # -----------------------------------------------------
-        # Container not found
+        # POD NOT FOUND
         # -----------------------------------------------------
 
-        if container is None:
+        if pod is None:
 
             return {
 
                 "server":
                     server_name,
 
-                "container_id":
+                "pod_name":
+                    None,
+
+                "pod_ip":
                     None,
 
                 "status":
@@ -258,77 +343,78 @@ class ResourceMonitoringAgent:
                 "latency_ms":
                     0,
 
-                "network_rx_mb":
-                    0,
-
-                "network_tx_mb":
-                    0,
-
                 "restart_count":
                     0
             }
 
         # -----------------------------------------------------
-        # Container status
+        # POD STATUS
         # -----------------------------------------------------
 
-        status = container.status
+        pod_status = pod.status.phase
 
-        if status == "running":
-
+        if pod_status == "Running":
             health = 1
-
         else:
-
             health = 0
 
         # -----------------------------------------------------
-        # Docker statistics
+        # POD IP
         # -----------------------------------------------------
 
-        stats = container.stats(
-            stream=False
-        )
-
-        # -----------------------------------------------------
-        # CPU
-        # -----------------------------------------------------
-
-        cpu_percent = (
-            self.calculate_cpu_percent(
-                stats
-            )
-        )
-
-        # -----------------------------------------------------
-        # MEMORY
-        # -----------------------------------------------------
-
-        (
-            memory_percent,
-            memory_usage_mb
-        ) = self.get_memory_metrics(
-            stats
-        )
-
-        # -----------------------------------------------------
-        # NETWORK
-        # -----------------------------------------------------
-
-        (
-            network_rx_mb,
-            network_tx_mb
-        ) = self.get_network_metrics(
-            stats
-        )
+        pod_ip = pod.status.pod_ip
 
         # -----------------------------------------------------
         # RESTART COUNT
         # -----------------------------------------------------
 
-        restart_count = container.attrs.get(
-            "RestartCount",
-            0
+        restart_count = 0
+
+        if pod.status.container_statuses:
+
+            for container_status in (
+                pod.status.container_statuses
+            ):
+
+                restart_count += (
+                    container_status.restart_count or 0
+                )
+
+        # -----------------------------------------------------
+        # CPU + MEMORY
+        # -----------------------------------------------------
+
+        (
+            cpu_percent,
+            memory_usage_mb,
+            cpu_millicores
+        ) = self.get_resource_usage(
+            pod.metadata.name
+        )
+
+        # -----------------------------------------------------
+        # MEMORY PERCENT
+        # -----------------------------------------------------
+        #
+        # Metrics Server gives current memory usage.
+        # To keep compatibility with your old interface,
+        # we calculate percentage against a configurable
+        # prototype reference of 512 MB.
+        #
+        # This value is a project design/reference value,
+        # not Kubernetes' actual memory utilization percentage.
+        # -----------------------------------------------------
+
+        memory_reference_mb = 512.0
+
+        memory_percent = (
+            memory_usage_mb /
+            memory_reference_mb
+        ) * 100
+
+        memory_percent = max(
+            0.0,
+            min(100.0, memory_percent)
         )
 
         # -----------------------------------------------------
@@ -348,6 +434,20 @@ class ResourceMonitoringAgent:
         )
 
         # -----------------------------------------------------
+        # NETWORK METRICS
+        # -----------------------------------------------------
+        #
+        # Metrics Server does not provide per-pod network
+        # byte counters through the same API.
+        #
+        # Keep these fields for compatibility.
+        # They can be implemented later if required.
+        # -----------------------------------------------------
+
+        # network_rx_mb = 0.0
+        # network_tx_mb = 0.0
+
+        # -----------------------------------------------------
         # FINAL RESULT
         # -----------------------------------------------------
 
@@ -356,11 +456,14 @@ class ResourceMonitoringAgent:
             "server":
                 server_name,
 
-            "container_id":
-                container.short_id,
+            "pod_name":
+                pod.metadata.name,
+
+            "pod_ip":
+                pod_ip,
 
             "status":
-                status,
+                pod_status,
 
             "health":
                 health,
@@ -369,22 +472,16 @@ class ResourceMonitoringAgent:
                 cpu_percent,
 
             "memory_percent":
-                memory_percent,
+                round(memory_percent, 2),
 
             "memory_usage_mb":
-                memory_usage_mb,
+                round(memory_usage_mb, 2),
 
             "active_connections":
                 active_connections,
 
             "latency_ms":
                 latency_ms,
-
-            "network_rx_mb":
-                network_rx_mb,
-
-            "network_tx_mb":
-                network_tx_mb,
 
             "restart_count":
                 restart_count
@@ -400,13 +497,13 @@ class ResourceMonitoringAgent:
 
         for (
             server_name,
-            image_name
+            app_label
         ) in self.servers.items():
 
             results[server_name] = (
                 self.get_server_metrics(
                     server_name,
-                    image_name
+                    app_label
                 )
             )
 
@@ -447,7 +544,7 @@ if __name__ == "__main__":
     agent = ResourceMonitoringAgent()
 
     print(
-        "\nResource Monitoring Agent Started\n"
+        "\nKubernetes Resource Monitoring Agent Started\n"
     )
 
     while True:
@@ -468,14 +565,10 @@ if __name__ == "__main__":
                 f"{data['active_connections']} | "
                 f"Latency: "
                 f"{data['latency_ms']} ms | "
-                f"RX: "
-                f"{data['network_rx_mb']} MB | "
-                f"TX: "
-                f"{data['network_tx_mb']} MB | "
                 f"Restarts: "
                 f"{data['restart_count']}"
             )
 
         print("-" * 120)
 
-        time.sleep(2)
+        time.sleep(5)

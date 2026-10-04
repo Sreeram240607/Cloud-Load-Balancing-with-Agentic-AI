@@ -81,7 +81,7 @@ def fake_user(user_id):
 
 threads = []
 
-number_of_users = 20
+number_of_users = 50
 
 for i in range(number_of_users):
 
