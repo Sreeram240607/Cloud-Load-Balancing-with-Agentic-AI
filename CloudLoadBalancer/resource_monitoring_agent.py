@@ -1,6 +1,8 @@
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 import time
+import threading
+import copy
 
 
 class ResourceMonitoringAgent:
@@ -69,6 +71,18 @@ class ResourceMonitoringAgent:
                 "latency_ms": 0
             }
         }
+
+        # Kubernetes API data changes more slowly than request-level metrics.
+        # Keep a short-lived cache and refresh it in the background after the
+        # first snapshot so requests do not wait on six API calls every time.
+        self.metrics_cache_ttl_seconds = max(0.5, float(
+            __import__("os").environ.get("RESOURCE_METRICS_CACHE_TTL", "2.0")
+        ))
+        self._cache_lock = threading.RLock()
+        self._metrics_cache = {}
+        self._metrics_cache_updated_at = 0.0
+        self._refresh_in_progress = False
+        self._cache_ready = threading.Event()
 
     # =========================================================
     # FIND KUBERNETES POD
@@ -491,23 +505,82 @@ class ResourceMonitoringAgent:
     # GET ALL SERVERS
     # =========================================================
 
+    def _refresh_kubernetes_metrics(self):
+        """Fetch slow-changing Kubernetes metrics once and cache them."""
+        try:
+            snapshot = {}
+            for server_name, app_label in self.servers.items():
+                data = self.get_server_metrics(server_name, app_label)
+                # These fields are request-level and must always be overlaid fresh.
+                data.pop("active_connections", None)
+                data.pop("latency_ms", None)
+                snapshot[server_name] = data
+            with self._cache_lock:
+                self._metrics_cache = snapshot
+                self._metrics_cache_updated_at = time.monotonic()
+        finally:
+            with self._cache_lock:
+                self._refresh_in_progress = False
+                if self._metrics_cache:
+                    self._cache_ready.set()
+
+    def _refresh_worker(self):
+        try:
+            self._refresh_kubernetes_metrics()
+        except Exception as error:
+            # Keep the last known snapshot if a background refresh fails.
+            print(f"Warning: Resource metrics refresh failed; retaining cache: {error}")
+            with self._cache_lock:
+                self._refresh_in_progress = False
+                if self._metrics_cache:
+                    self._cache_ready.set()
+
     def get_all_metrics(self):
+        """Return cached Kubernetes data with current application metrics.
 
-        results = {}
+        The first call obtains a snapshot synchronously. Later calls return the
+        last snapshot immediately and schedule at most one background refresh
+        when the cache expires, avoiding a Kubernetes API round-trip per request.
+        """
+        now = time.monotonic()
+        need_initial_refresh = False
+        with self._cache_lock:
+            if not self._metrics_cache:
+                if not self._refresh_in_progress:
+                    self._refresh_in_progress = True
+                    need_initial_refresh = True
+            elif (now - self._metrics_cache_updated_at >= self.metrics_cache_ttl_seconds
+                  and not self._refresh_in_progress):
+                self._refresh_in_progress = True
+                threading.Thread(
+                    target=self._refresh_worker,
+                    name="resource-metrics-refresh",
+                    daemon=True,
+                ).start()
+            snapshot = copy.deepcopy(self._metrics_cache)
 
-        for (
-            server_name,
-            app_label
-        ) in self.servers.items():
+        if need_initial_refresh:
+            try:
+                self._refresh_kubernetes_metrics()
+            except Exception as error:
+                print(f"Warning: Initial resource metrics refresh failed: {error}")
+            with self._cache_lock:
+                snapshot = copy.deepcopy(self._metrics_cache)
+        elif not self._cache_ready.is_set():
+            # Concurrent requests during the very first snapshot wait briefly
+            # instead of routing with an empty monitoring dictionary.
+            self._cache_ready.wait(timeout=5.0)
+            with self._cache_lock:
+                snapshot = copy.deepcopy(self._metrics_cache)
 
-            results[server_name] = (
-                self.get_server_metrics(
-                    server_name,
-                    app_label
-                )
-            )
+        with self._cache_lock:
+            app_metrics = copy.deepcopy(self.application_metrics)
 
-        return results
+        for server_name, data in snapshot.items():
+            live = app_metrics.get(server_name, {})
+            data["active_connections"] = live.get("active_connections", 0)
+            data["latency_ms"] = live.get("latency_ms", 0)
+        return snapshot
 
     # =========================================================
     # UPDATE APPLICATION METRICS
@@ -521,18 +594,9 @@ class ResourceMonitoringAgent:
     ):
 
         if server_name in self.application_metrics:
-
-            self.application_metrics[
-                server_name
-            ]["active_connections"] = (
-                active_connections
-            )
-
-            self.application_metrics[
-                server_name
-            ]["latency_ms"] = (
-                latency_ms
-            )
+            with self._cache_lock:
+                self.application_metrics[server_name]["active_connections"] = active_connections
+                self.application_metrics[server_name]["latency_ms"] = latency_ms
 
 
 # =============================================================

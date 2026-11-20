@@ -13,15 +13,34 @@ class DecisionRoutingAgent:
     7. Health Status
     8. Restart Count
 
-    This is the baseline rule-based decision engine.
-
-    Agent Memory and SLA Reflection will be integrated later.
+    This is a score-based decision engine with recency-weighted SLA learning.
+    Historical SLA performance can restrict fairness eligibility when a server
+    has enough observations and performs substantially worse than its peers.
     """
 
     def __init__(self):
 
         # Agent Memory reference
         self.memory = None
+
+        # =====================================================
+        # FAIRNESS SETTINGS & ROUTING COUNTERS
+        # =====================================================
+        # Track how often this agent selects each server.
+        # These counters are in-memory and reset when the agent restarts.
+        self.routing_counts = {}
+        self._routing_lock = __import__("threading").Lock()
+
+        # Fairness applies only when scores are almost identical. This prevents
+        # balancing counts from routinely overriding a meaningfully better score.
+        self.fairness_tolerance = 0.02
+
+        # SLA-history eligibility settings. These apply only when a server
+        # has enough history; new/unknown servers are not penalized for
+        # lacking observations. A server is filtered when its historical
+        # score is more than this gap below the best experienced server.
+        self.sla_history_min_samples = 5
+        self.sla_history_gap = 0.15
 
         # =====================================================
         # BASE RESOURCE WEIGHTS
@@ -307,42 +326,66 @@ class DecisionRoutingAgent:
     # MEMORY SCORE
     # =========================================================
 
+    
     def memory_score(
         self,
         server_name,
         workload_type,
         traffic_state
     ):
-
-        # No memory available yet
+        """Score the latest bounded history for this server and condition."""
         if self.memory is None:
             return 0.5
 
-        experiences = self.memory.get_condition_experiences(
-            workload_type,
-            traffic_state
-        )
+        # AgentMemory's indexed method avoids scanning the full history.
+        if hasattr(self.memory, "get_server_condition_experiences"):
+            server_experiences = self.memory.get_server_condition_experiences(
+                server_name, workload_type, traffic_state
+            )
+        else:
+            # Backward compatibility with older AgentMemory implementations.
+            experiences = self.memory.get_condition_experiences(
+                workload_type, traffic_state
+            )
+            server_experiences = [
+                experience for experience in experiences
+                if experience.get("selected_server") == server_name
+            ][-50:]
 
-        server_experiences = [
-            experience
-            for experience in experiences
-            if experience["selected_server"] == server_name
-        ]
-
-        # No previous experience for this server
         if not server_experiences:
             return 0.5
 
-        sla_met = sum(
-            1
-            for experience in server_experiences
-            if experience["sla_status"] == "SLA_MET"
+        half_life = 15.0
+        weighted_successes = 0.0
+        total_weight = 0.0
+        count = len(server_experiences)
+
+        for index, experience in enumerate(server_experiences):
+            age = count - 1 - index
+            weight = 0.5 ** (age / half_life)
+            total_weight += weight
+            if experience.get("sla_status") == "SLA_MET":
+                weighted_successes += weight
+
+        return (weighted_successes + 1.0) / (total_weight + 2.0)
+
+    def history_observation_count(self, server_name, workload_type, traffic_state):
+        """Count all observations using an index, not a full history scan."""
+        if self.memory is None:
+            return 0
+
+        if hasattr(self.memory, "get_server_condition_experience_count"):
+            return self.memory.get_server_condition_experience_count(
+                server_name, workload_type, traffic_state
+            )
+
+        experiences = self.memory.get_condition_experiences(
+            workload_type, traffic_state
         )
-
-        total = len(server_experiences)
-
-        # Higher SLA compliance = higher historical score
-        return sla_met / total
+        return sum(
+            1 for experience in experiences
+            if experience.get("selected_server") == server_name
+        )
 
     # =========================================================
     # CALCULATE SERVER SCORE
@@ -669,39 +712,79 @@ class DecisionRoutingAgent:
             }
 
         # -----------------------------------------------------
-        # Select highest score
+        # SLA-AWARE ELIGIBILITY, THEN FAIRNESS-AWARE SELECTION
         # -----------------------------------------------------
 
-        best_server = max(
+        # First apply the existing score-based fairness window.
+        best_score = max(server["score"] for server in healthy_servers)
 
-            healthy_servers,
+        eligible_servers = [
+            server
+            for server in healthy_servers
+            if server["score"] >= best_score - self.fairness_tolerance
+        ]
 
-            key=lambda x: x["score"]
-        )
+        # Next, compare historical SLA scores only for servers with enough
+        # observations. New servers are retained because their history is
+        # insufficient to justify excluding them.
+        experienced_servers = [
+            server for server in eligible_servers
+            if self.history_observation_count(
+                server["server"], workload_type, traffic_state
+            ) >= self.sla_history_min_samples
+        ]
+
+        if experienced_servers:
+            best_historical_score = max(
+                server["historical_memory_score"]
+                for server in experienced_servers
+            )
+
+            reliable_candidates = [
+                server for server in eligible_servers
+                if (
+                    self.history_observation_count(
+                        server["server"], workload_type, traffic_state
+                    ) < self.sla_history_min_samples
+                    or server["historical_memory_score"]
+                    >= best_historical_score - self.sla_history_gap
+                )
+            ]
+
+            # Keep a safe fallback: never produce an empty candidate list.
+            if reliable_candidates:
+                eligible_servers = reliable_candidates
+
+        # Initialize counters and choose atomically because Flask may process
+        # multiple fake-user requests concurrently.
+        with self._routing_lock:
+            for server in healthy_servers:
+                self.routing_counts.setdefault(server["server"], 0)
+
+            # Fairness is only a tie-breaker among near-equal scores. The score
+            # remains the primary criterion; counts cannot select a much worse
+            # candidate merely because it has been selected less often.
+            best_server = min(
+                eligible_servers,
+                key=lambda server: (
+                    self.routing_counts[server["server"]],
+                    -server["score"],
+                ),
+            )
+            selected_server = best_server["server"]
+            self.routing_counts[selected_server] += 1
 
         # -----------------------------------------------------
-        # Return decision
+        # RETURN DECISION
         # -----------------------------------------------------
 
         return {
-
-            "selected_server":
-                best_server["server"],
-
-            "selected_score":
-                best_server["score"],
-
-            "workload_type":
-                workload_type,
-
-            "traffic_state":
-                traffic_state,
-
-            "server_scores":
-                server_scores,
-
-            "decision":
-                "ROUTE_TO_SELECTED_SERVER"
+            "selected_server": selected_server,
+            "selected_score": best_server["score"],
+            "workload_type": workload_type,
+            "traffic_state": traffic_state,
+            "server_scores": server_scores,
+            "decision": "ROUTE_TO_SELECTED_SERVER"
         }
 
 

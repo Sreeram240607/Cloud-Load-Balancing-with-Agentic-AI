@@ -94,6 +94,7 @@ for server in decision["server_scores"]:
             f"   Latency Score    : {server['latency_score']:.4f}\n"
             f"   Workload Score   : {server['workload_score']:.4f}\n"
             f"   Traffic Score    : {server['traffic_score']:.4f}\n"
+            f"   Historical Score : {server['historical_memory_score']:.4f}\n"
             f"   Restart Score    : {server['restart_score']:.4f}"
         )
 

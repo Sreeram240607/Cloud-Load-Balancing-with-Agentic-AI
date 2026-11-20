@@ -1,0 +1,29 @@
+
+# Python virtual environments
+.venv/
+.venv*/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Environment variables
+.env
+.env.*
+
+# IDE
+.vscode/
+
+# Temporary backups
+*.backup
+*.bak
+
+# Docker image archives
+*.tar
+
+# OS files
+.DS_Store
+Thumbs.db
+    

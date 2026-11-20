@@ -9,6 +9,7 @@ class SLAReflectionAgent:
         self.total_requests = 0
         self.sla_met_count = 0
         self.sla_violated_count = 0
+        self.failed_count = 0
         self.total_latency_ms = 0.0
 
         # Per-server statistics
@@ -27,6 +28,7 @@ class SLAReflectionAgent:
                 "total_requests": 0,
                 "sla_met": 0,
                 "sla_violated": 0,
+                "failed": 0,
                 "total_latency_ms": 0.0
             }
 
@@ -35,12 +37,22 @@ class SLAReflectionAgent:
     # EVALUATE SLA
     # ========================================================
 
-    def evaluate(self, actual_latency_ms, server_name=None):
+    def evaluate(self, actual_latency_ms, server_name=None, failed=False):
 
         actual_latency_ms = float(actual_latency_ms)
 
+        # A failed request (timeout, connection error, 5xx) is always
+        # an SLA violation, however fast the failure was.
+        if failed:
+
+            status = "SLA_VIOLATED"
+
+            self.sla_violated_count += 1
+
+            self.failed_count += 1
+
         # Check SLA
-        if actual_latency_ms <= self.sla_latency_limit_ms:
+        elif actual_latency_ms <= self.sla_latency_limit_ms:
 
             status = "SLA_MET"
 
@@ -78,6 +90,10 @@ class SLAReflectionAgent:
 
                 server_data["sla_violated"] += 1
 
+                if failed:
+
+                    server_data["failed"] += 1
+
 
         return {
             "actual_latency_ms": round(
@@ -87,7 +103,9 @@ class SLAReflectionAgent:
 
             "sla_limit_ms": self.sla_latency_limit_ms,
 
-            "status": status
+            "status": status,
+
+            "failed": failed
         }
 
 
@@ -129,6 +147,9 @@ class SLAReflectionAgent:
 
             "sla_violated":
                 self.sla_violated_count,
+
+            "failed_requests":
+                self.failed_count,
 
             "compliance_percentage":
                 round(
@@ -187,6 +208,9 @@ class SLAReflectionAgent:
 
                 "sla_violated":
                     data["sla_violated"],
+
+                "failed":
+                    data.get("failed", 0),
 
                 "compliance_percentage":
                     round(

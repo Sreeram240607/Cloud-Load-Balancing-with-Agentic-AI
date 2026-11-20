@@ -1,0 +1,60 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: mysql-backup
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 120
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 120
+
+      template:
+        metadata:
+          labels:
+            app: mysql-backup
+
+        spec:
+          restartPolicy: OnFailure
+
+          containers:
+            - name: db-backup
+              image: cloud-load-balancer:dev
+              imagePullPolicy: Never
+
+              command: ["python", "db_backup.py", "backup"]
+
+              env:
+                - name: TZ
+                  value: Asia/Kolkata
+                - name: MYSQL_HOST
+                  value: "mysql-service"
+                - name: MYSQL_PORT
+                  value: "3306"
+                - name: MYSQL_USER
+                  value: "root"
+                - name: MYSQL_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: mysql-secret
+                      key: MYSQL_ROOT_PASSWORD
+                - name: MYSQL_DATABASE
+                  value: "cloud_load_balancer"
+                - name: BACKUP_DIR
+                  value: "/app/data/db_backups"
+                - name: BACKUP_KEEP
+                  value: "100"
+
+              volumeMounts:
+                - name: agent-memory-storage
+                  mountPath: /app/data
+
+          volumes:
+            - name: agent-memory-storage
+              persistentVolumeClaim:
+                claimName: agent-memory-pvc

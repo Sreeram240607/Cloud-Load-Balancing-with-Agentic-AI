@@ -1,0 +1,34 @@
+[
+    {
+        "workload_type": "HEAVY_COMPUTE",
+        "traffic_state": "HIGH_VOLUME",
+        "selected_server": "Server 1",
+        "actual_latency_ms": 700.0,
+        "sla_limit_ms": 500,
+        "sla_status": "SLA_VIOLATED"
+    },
+    {
+        "workload_type": "HEAVY_COMPUTE",
+        "traffic_state": "HIGH_VOLUME",
+        "selected_server": "Server 1",
+        "actual_latency_ms": 650.0,
+        "sla_limit_ms": 500,
+        "sla_status": "SLA_VIOLATED"
+    },
+    {
+        "workload_type": "HEAVY_COMPUTE",
+        "traffic_state": "HIGH_VOLUME",
+        "selected_server": "Server 2",
+        "actual_latency_ms": 300.0,
+        "sla_limit_ms": 500,
+        "sla_status": "SLA_MET"
+    },
+    {
+        "workload_type": "HEAVY_COMPUTE",
+        "traffic_state": "HIGH_VOLUME",
+        "selected_server": "Server 2",
+        "actual_latency_ms": 350.0,
+        "sla_limit_ms": 500,
+        "sla_status": "SLA_MET"
+    }
+]

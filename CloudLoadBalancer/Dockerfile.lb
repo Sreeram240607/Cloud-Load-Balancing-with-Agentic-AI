@@ -1,3 +1,4 @@
+
 FROM python:3.12-slim
 
 WORKDIR /app
@@ -10,6 +11,9 @@ COPY decision_routing_agent.py .
 COPY sla_reflection_agent.py .
 COPY agent_memory.py .
 COPY dashboard.py .
+
+# Add Backup Management
+COPY backup_management/ ./backup_management/
 
 RUN pip install --no-cache-dir flask requests psutil kubernetes
 

@@ -1,0 +1,3 @@
+scenario,mode,repeat,total,compliance_pct,failed_pct,mean_ms,p95_ms,share_server1,share_server2,share_server3
+normal,round_robin,1,200,99.5,0.0,195.77,368.82,33.0,33.5,33.5
+normal,agentic,1,200,99.5,0.0,197.35,371.95,0.0,62.5,37.5
